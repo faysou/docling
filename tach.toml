@@ -195,6 +195,11 @@ layer = "core"
 depends_on = ["docling.backend", "docling.utils"]
 
 [[modules]]
+path = "docling.utils.pdf_markdown_links"
+layer = "core"
+depends_on = ["docling.utils", "docling.utils.pdf_char_geometry"]
+
+[[modules]]
 path = "docling.utils"
 layer = "core"
 depends_on = [
@@ -415,6 +420,10 @@ depends_on = [
   "docling.datamodel",
   "docling.models",
   "docling.models.inference_engines.vlm",
+  "docling.models.stages.page_assemble",
+  "docling.models.stages.reading_order",
+  "docling.models.stages.script_position",
+  "docling.utils.pdf_char_geometry",
   "docling.utils",
 ]
 
@@ -579,6 +588,8 @@ depends_on = [
   "docling.datamodel",
   "docling.datamodel.pipeline_options_vlm_model",
   "docling.models.stages.vlm_convert",
+  "docling.models.stages.heading_hierarchy",
+  "docling.models.stages.layout",
   "docling.models.vlm_pipeline_models",
   "docling.pipeline.base_pipeline",
   "docling.utils",
@@ -692,6 +703,7 @@ depends_on = [
   "docling.pipeline.asr_pipeline",
   "docling.pipeline.vlm_pipeline",
   "docling.utils",
+  "docling.utils.pdf_markdown_links",
 ]
 
 [[modules]]
