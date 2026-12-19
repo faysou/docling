@@ -46,6 +46,8 @@ from docling.datamodel.base_models import (
 )
 from docling.datamodel.document import ConversionResult, InputDocument
 from docling.datamodel.pipeline_options import (
+    HeadingHierarchyOptions,
+    LayoutObjectDetectionOptions,
     VlmConvertOptions,
     VlmPipelineOptions,
 )
@@ -58,6 +60,34 @@ from docling.datamodel.pipeline_options_vlm_model import (
 )
 from docling.datamodel.progress import ProgressReporter
 from docling.datamodel.settings import settings
+from docling.models.stages.heading_hierarchy.heading_hierarchy_model import (
+    HeadingHierarchyModel,
+)
+from docling.models.stages.layout.layout_object_detection_model import (
+    LayoutObjectDetectionModel,
+)
+from docling.models.stages.vlm_convert.doclang_diagrams import (
+    preserve_unverified_displays,
+    recover_picture_diagrams,
+)
+from docling.models.stages.vlm_convert.doclang_hybrid import (
+    join_doclang_paragraphs,
+    promote_doclang_bookmarks,
+    reconcile_doclang_page,
+    restore_inline_math,
+)
+from docling.models.stages.vlm_convert.doclang_native import NativeDocLang
+from docling.models.stages.vlm_convert.doclang_pictures import (
+    reconcile_doclang_pictures,
+)
+from docling.models.stages.vlm_convert.doclang_structure import (
+    continue_doclang_notes,
+    restore_doclang_structure,
+)
+from docling.models.stages.vlm_convert.doclang_tables import (
+    relink_table_diagrams,
+    restore_table_diagrams,
+)
 
 # VlmResponseFormat is actually ResponseFormat from pipeline_options_vlm_model
 # No need to import it separately as it's already imported above
@@ -70,6 +100,12 @@ from docling.utils.vlm_utils import normalize_section_header_levels
 
 _log = logging.getLogger(__name__)
 _DOCLANG_OPEN_RE = re.compile(r"<doclang(?:\s[^>]*)?>")
+# Consume an unterminated region once so its contents cannot become tags.
+_DOCLANG_TAG_RE = re.compile(
+    r"<!--.*?(?:-->|\Z)|<!\[CDATA\[.*?(?:\]\]>|\Z)|<\?.*?(?:\?>|\Z)|"
+    r"<(?P<closing>/)?(?P<name>[A-Za-z_][\w:.-]*)(?=[\s/>])[^<>]*>",
+    re.DOTALL,
+)
 # Any DocTags tag other than a <loc_N> coordinate.
 _DOCTAGS_ELEMENT_TAG_RE = re.compile(r"</?(?!loc_)[a-z][a-z0-9_]*>")
 # Formats whose mappers keep raw heading depths per page; the joined document is normalized.
@@ -167,6 +203,20 @@ class VlmPipeline(PaginatedPipeline):
                 accelerator_options=self.pipeline_options.accelerator_options,
             ),
         ]
+        self.hybrid_layout_model = (
+            LayoutObjectDetectionModel(
+                artifacts_path=self.artifacts_path,
+                accelerator_options=self.pipeline_options.accelerator_options,
+                options=LayoutObjectDetectionOptions(),
+                enable_remote_services=self.pipeline_options.enable_remote_services,
+            )
+            if vlm_convert_options.doclang.native_first
+            or (
+                vlm_convert_options.doclang.hybrid
+                and self.pipeline_options.generate_picture_images
+            )
+            else None
+        )
 
         _log.info("Using new VlmConvertModel with runtime system")
 
@@ -382,6 +432,20 @@ class VlmPipeline(PaginatedPipeline):
                 if page_no in page_documents
             ]
         )
+        options = self.pipeline_options.vlm_options
+        if isinstance(options, VlmConvertOptions) and (
+            options.doclang.hybrid or options.doclang.native_first
+        ):
+            outline = conv_res.input._backend.get_document_outline()
+            promote_doclang_bookmarks(conv_res.document, outline)
+            continue_doclang_notes(conv_res.document)
+            join_doclang_paragraphs(conv_res.document)
+            HeadingHierarchyModel(
+                HeadingHierarchyOptions(enabled=True)
+            ).assign_heading_levels(
+                conv_res.document,
+                outline=outline,
+            )
         nemotron_pages = {
             str(page.page_no): page.predictions.vlm_response.nemotron_parse.model_dump()
             for page in conv_res.pages
@@ -398,10 +462,54 @@ class VlmPipeline(PaginatedPipeline):
         self, page_documents: list[tuple[int, DoclingDocument]]
     ) -> DoclingDocument:
         document = self._concatenate_page_documents(page_documents)
+        relink_table_diagrams(document)
         if self._response_format() in _RAW_HEADING_DEPTH_FORMATS:
             # Once per document, so a heading depth has one level on all pages.
             normalize_section_header_levels(document)
         return document
+
+    def _page_documents(
+        self, conv_res: ConversionResult, pages: list[Page]
+    ) -> Generator[tuple[Page, DoclingDocument], None, None]:
+        options = self.pipeline_options.vlm_options
+        if (
+            isinstance(options, VlmConvertOptions)
+            and options.doclang.native_first
+            and conv_res.input.format == InputFormat.PDF
+        ):
+            assert self.hybrid_layout_model is not None
+            model = self.build_pipe[0]
+            assert isinstance(model, VlmConvertModel)
+            native = NativeDocLang(
+                model,
+                self.pipeline_options.generate_picture_images,
+            )
+            predictions = self.hybrid_layout_model.predict_layout(conv_res, pages)
+            fallback = []
+            for page, prediction in zip(pages, predictions, strict=True):
+                document = native.convert(conv_res, page, prediction)
+                if document is None:
+                    fallback.append(page)
+                    continue
+                self._finalize_page_output(document, page)
+                backend = conv_res.input._backend
+                if (
+                    document.pictures
+                    and self.pipeline_options.generate_picture_images
+                    and isinstance(backend, PdfDocumentBackend)
+                ):
+                    reconcile_doclang_pictures(
+                        page,
+                        document,
+                        prediction,
+                        max_pixels=backend.options.max_image_pixels,
+                    )
+                yield page, document
+            pages = fallback
+        if pages:
+            for page in self._apply_on_pages(conv_res, pages):
+                if page.size is not None:
+                    yield page, self._finalize_page_document(conv_res, page)
 
     def _process_page_batch(
         self,
@@ -413,10 +521,42 @@ class VlmPipeline(PaginatedPipeline):
         total_pages: int,
     ) -> None:
         try:
-            for page in self._apply_on_pages(conv_res, page_batch):
-                if page.size is None:
-                    continue
-                document = self._finalize_page_document(conv_res, page)
+            for page, document in self._page_documents(conv_res, page_batch):
+                options = self.pipeline_options.vlm_options
+                if isinstance(options, VlmConvertOptions) and (
+                    options.doclang.hybrid
+                    or (options.doclang.native_first and page.assembled is None)
+                ):
+                    model = self.build_pipe[0]
+                    assert isinstance(model, VlmConvertModel)
+                    reconcile_doclang_page(page, document, model, conv_res)
+                    if self.pipeline_options.generate_picture_images:
+                        backend = conv_res.input._backend
+                        if isinstance(backend, PdfDocumentBackend):
+                            if self.hybrid_layout_model is not None and (
+                                document.pictures or document.tables
+                            ):
+                                prediction = self.hybrid_layout_model.predict_layout(
+                                    conv_res, [page]
+                                )[0]
+                                reconcile_doclang_pictures(
+                                    page,
+                                    document,
+                                    prediction,
+                                    max_pixels=backend.options.max_image_pixels,
+                                )
+                            restore_table_diagrams(
+                                page, document, backend.options.max_image_pixels
+                            )
+                            preserve_unverified_displays(
+                                page, document, backend.options.max_image_pixels
+                            )
+                if isinstance(options, VlmConvertOptions) and (
+                    options.doclang.hybrid or options.doclang.native_first
+                ):
+                    restore_inline_math(page, document, conv_res)
+                    restore_doclang_structure(page, document)
+                    recover_picture_diagrams(page, document, conv_res)
                 self._enrich_page_document(conv_res, page, document)
                 page_documents[page.page_no] = document
                 processed_page_nos.add(page.page_no)
@@ -480,6 +620,12 @@ class VlmPipeline(PaginatedPipeline):
         failed_pages = 0
         for page in conv_res.pages:
             vlm_response = page.predictions.vlm_response
+            if (
+                page.assembled is not None
+                and isinstance(self.pipeline_options.vlm_options, VlmConvertOptions)
+                and self.pipeline_options.vlm_options.doclang.native_first
+            ):
+                continue
             if vlm_response is None:
                 conv_res.errors.append(
                     ErrorItem(
@@ -751,8 +897,19 @@ class VlmPipeline(PaginatedPipeline):
             )
             return DoclingDocument(name=f"page_{page.page_no}")
 
+        fragment = self._close_doclang_formula_cdata(fragment)
         try:
-            document = DocLangDocDeserializer().deserialize_str(fragment)
+            try:
+                document = DocLangDocDeserializer().deserialize_str(
+                    fragment, repair_unescaped_text=True
+                )
+            except ValueError:
+                repaired = self._close_doclang_picture_captions(fragment)
+                if repaired == fragment:
+                    raise
+                document = DocLangDocDeserializer().deserialize_str(
+                    repaired, repair_unescaped_text=True
+                )
         except Exception as exc:
             conv_res.errors.append(
                 ErrorItem(
@@ -766,6 +923,59 @@ class VlmPipeline(PaginatedPipeline):
             return DoclingDocument(name=f"page_{page.page_no}")
         self._scale_doclang_to_page(document, page)
         return document
+
+    @staticmethod
+    def _close_doclang_formula_cdata(fragment: str) -> str:
+        # A second formula's CDATA opener can hide the intervening list boundary.
+        parts = []
+        start = 0
+        for match in _DOCLANG_TAG_RE.finditer(fragment):
+            if not match[0].startswith("<![CDATA[") or not fragment.endswith(
+                "<formula>", 0, match.start()
+            ):
+                continue
+            body = match[0]
+            if not body.endswith("]]>"):
+                break
+            end = body.find("</formula><ldiv><marker>")
+            next_formula = body.find("<formula><![CDATA[")
+            if end < 0 or next_formula < end:
+                continue
+            boundary = body[end:next_formula]
+            if not re.fullmatch(
+                r"</formula><ldiv><marker>[^<>]+</marker></ldiv>"
+                r'(?:<location value="[0-9]+"/>){4}[^<]*(?:<formula>[^<]*</formula>[^<]*)*',
+                boundary,
+            ):
+                continue
+            cut = match.start() + end
+            parts.extend((fragment[start:cut], "]]>"))
+            start = cut
+        return "".join([*parts, fragment[start:]]) if parts else fragment
+
+    @staticmethod
+    def _close_doclang_picture_captions(fragment: str) -> str:
+        stack: list[str] = []
+        parts: list[str] = []
+        start = 0
+        for match in _DOCLANG_TAG_RE.finditer(fragment):
+            name = match.group("name")
+            if name is None or match.group().endswith("/>"):
+                continue
+            if not match.group("closing"):
+                stack.append(name)
+                continue
+            if name == "picture" and stack[-2:] == ["picture", "caption"]:
+                parts.extend((fragment[start : match.start()], "</caption>"))
+                start = match.start()
+                stack.pop()
+            if not stack or stack.pop() != name:
+                return fragment
+
+        if stack or not parts:
+            return fragment
+        parts.append(fragment[start:])
+        return "".join(parts)
 
     @staticmethod
     def _scale_doclang_to_page(document: DoclingDocument, page: Page) -> None:
@@ -1000,13 +1210,19 @@ class VlmPipeline(PaginatedPipeline):
         if self.pipeline_options.generate_picture_images and image is not None:
             assert page.size is not None
             scale = self.pipeline_options.images_scale
+            # DocTags bboxes are in the pixels of the page image, which is already
+            # rendered at images_scale. The other formats give bboxes in page points.
+            bbox_in_image_pixels = self._response_format() == ResponseFormat.DOCTAGS
             for element, _level in document.iterate_items():
                 if not isinstance(element, PictureItem) or not element.prov:
                     continue
+                bbox = element.prov[0].bbox
                 crop_bbox = (
-                    element.prov[0]
-                    .bbox.scaled(scale=scale)
-                    .to_top_left_origin(page_height=page.size.height * scale)
+                    bbox.to_top_left_origin(page_height=image.height)
+                    if bbox_in_image_pixels
+                    else bbox.scaled(scale=scale).to_top_left_origin(
+                        page_height=page.size.height * scale
+                    )
                 )
                 element.image = ImageRef.from_pil(
                     image.crop(crop_bbox.as_tuple()), dpi=int(72 * scale)
